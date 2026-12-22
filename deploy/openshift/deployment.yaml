@@ -37,6 +37,8 @@ spec:
               value: /app/data
             - name: TRACE_DIR
               value: /app/evals/results
+            - name: GOOGLE_GENAI_API_VERSION
+              value: v1beta
             - name: ORACLE_MODEL
               value: gemini-flash-latest
             - name: AGENT_MODEL
