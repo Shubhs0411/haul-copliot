@@ -12,7 +12,7 @@ const STAGES = [
   },
   {
     title: "System of Velocity",
-    desc: "A LangGraph orchestrator routes each query to the right specialist, gates sensitive decisions behind human approval, and serves everything through a FastAPI runtime.",
+    desc: "A LangGraph orchestrator routes each query to the right specialist, holds sensitive recommendations for human approval (checkpointed to SQLite), and serves everything through an authenticated FastAPI runtime and an MCP server.",
   },
   {
     title: "System of Continuous Improvement",
@@ -54,11 +54,12 @@ export function Architecture() {
           Architecture
         </span>
         <h2 className="mt-2 text-3xl font-semibold tracking-tight sm:text-4xl">
-          Router → specialist → synthesizer
+          Router → specialist → approval → synthesizer
         </h2>
         <p className="mt-3 text-base" style={{ color: "var(--ink-secondary)" }}>
-          Every query is classified, routed to a domain specialist, optionally paused for
-          human review, then synthesized into a cited, auditable answer.
+          Every query is classified and routed to one domain specialist. Carrier vetting and
+          driver qualification drafts pause for a human reviewer before release; everything is
+          then synthesized into a cited, auditable answer.
         </p>
       </div>
 
@@ -71,20 +72,24 @@ export function Architecture() {
           <Arrow vertical />
           <Node label="Router" sub="intent classification" color="var(--brand-blue)" />
           <Arrow vertical />
+          <span className="text-[11px] uppercase tracking-wider" style={{ color: "var(--ink-muted)" }}>
+            routes to one of
+          </span>
 
-          <div className="flex w-full items-center justify-center gap-2">
-            {SPECIALISTS.map((s, i) => (
-              <div key={s.name} className="flex flex-1 items-center gap-2">
-                {i > 0 && <Arrow />}
-                <div className="flex-1">
-                  <Node label={s.name} sub={s.intent} color={s.color} />
-                </div>
+          <div className="flex w-full items-stretch justify-center gap-4">
+            {SPECIALISTS.map((s) => (
+              <div key={s.name} className="flex-1">
+                <Node label={s.name} sub={s.intent} color={s.color} />
               </div>
             ))}
           </div>
 
           <Arrow vertical />
-          <Node label="Approval Gate" sub="HITL when required" color="var(--brand-orange)" />
+          <Node
+            label="Approval Gate"
+            sub="reviewer approves the draft (carrier and driver decisions)"
+            color="var(--brand-orange)"
+          />
           <Arrow vertical />
           <Node label="Synthesizer" sub="final response + citations" color="var(--brand-blue)" />
           <Arrow vertical />
@@ -92,7 +97,8 @@ export function Architecture() {
           <div className="flex flex-wrap items-center justify-center gap-3">
             <Node label="Trace + Timeline" sub="observability" color="var(--brand-aqua)" />
             <Node label="Eval Harness" sub="quality scoring" color="var(--brand-aqua)" />
-            <Node label="FastAPI" sub="/v1/compliance/query" color="var(--brand-aqua)" />
+            <Node label="FastAPI" sub="API-key and JWT auth, scoped" color="var(--brand-aqua)" />
+            <Node label="MCP Server" sub="tools for agent clients" color="var(--brand-aqua)" />
           </div>
         </div>
       </div>

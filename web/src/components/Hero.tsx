@@ -9,7 +9,7 @@ const STATS = [
   { value: "4", label: "Specialist agents" },
   { value: "29", label: "Eval cases" },
   { value: "3", label: "Compliance stages" },
-  { value: "100%", label: "Cited responses" },
+  { value: "5", label: "MCP tools" },
 ];
 
 export function Hero() {

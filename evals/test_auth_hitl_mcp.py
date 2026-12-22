@@ -261,3 +261,43 @@ def test_mcp_regulation_resource_blocks_traversal():
     assert "Hours of Service" in regulation_doc("fmcsa_hos") or len(regulation_doc("fmcsa_hos")) > 100
     with pytest.raises(ValueError):
         regulation_doc("../../pyproject")
+
+
+# ── Risk badge extraction ──────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("text,expected", [
+    ("### 🚨 SAFETY STATUS: CRITICAL — CONDITIONAL\n\n**Carrier:** Red Line", "critical"),
+    ("**Status:** COMPLIANT\nNo issues found.", "compliant"),
+    ("Risk Level: High\nBrake violations above threshold.", "high"),
+    ("**Overall Risk:** Medium", "medium"),
+    ("STATUS: NON-COMPLIANT. Driver disqualified.", "non_compliant"),
+    ("Compliance Status: Conditional", "conditional"),
+    ("The 11-hour driving limit is set by 49 CFR 395.3(a)(3).", "unknown"),
+    ("Status: highlighted below\nRisk level: low", "low"),
+    ("", "unknown"),
+])
+def test_extract_risk_level(text, expected):
+    from src.compliance import extract_risk_level
+
+    assert extract_risk_level(text) == expected
+
+
+def test_hitl_payload_reports_draft_risk():
+    from src.api.main import _hitl_payload
+
+    held = {"status": "waiting_for_human", "thread_id": "t", "intent": QueryIntent.CARRIER_VETTING,
+            "interrupts": [{"id": "i", "value": {"draft_recommendation": "SAFETY STATUS: CRITICAL"}}]}
+    out = _hitl_payload(held)
+    assert out["risk_level"] == "critical" and out["intent"] == "carrier_vetting"
+
+
+def test_resume_unknown_thread_returns_409(monkeypatch, client):
+    from src.api import main
+
+    class Fake:
+        def resume_hitl(self, **kw):
+            raise ValueError("No pending approval for thread nope")
+
+    monkeypatch.setattr(main, "get_orchestrator", lambda: Fake())
+    r = client.post("/v1/compliance/query/hitl/nope/resume", json={"approved": True})
+    assert r.status_code == 409
