@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from src.graph.orchestrator import HaulCopilotOrchestrator
 from src.api.auth import enforce_auth, log_auth_mode
 from src.api.ingest_jobs import get_job_manager
-from src.compliance import audit_dqf_packet
+from src.compliance import audit_dqf_packet, extract_risk_level
 from src.eval.harness import EvalHarness
 from src.eval.test_cases import EVAL_SUITE
 from src.observability.tracer import get_tracer
@@ -63,6 +63,7 @@ class ComplianceResponse(BaseModel):
     query: str
     intent: str | None
     response: str
+    risk_level: str = "unknown"
     trace_id: str | None = None
     route: str | None = None
     timeline: list[dict[str, Any]] = Field(default_factory=list)
@@ -117,6 +118,7 @@ def compliance_query(request: ComplianceQuery):
             query=request.query,
             intent=result.get("intent").value if result.get("intent") else None,
             response=result["response"],
+            risk_level=extract_risk_level(result["response"]),
             trace_id=result.get("metadata", {}).get("trace"),
             route=result.get("metadata", {}).get("route"),
             timeline=result.get("metadata", {}).get("timeline", []),
@@ -140,6 +142,7 @@ def compliance_query_optimized(request: ComplianceQuery):
             query=request.query,
             intent=result.get("intent").value if result.get("intent") else None,
             response=result["response"],
+            risk_level=extract_risk_level(result["response"]),
             trace_id=result.get("metadata", {}).get("trace"),
             route=result.get("metadata", {}).get("route"),
             timeline=result.get("metadata", {}).get("timeline", []),
@@ -150,6 +153,21 @@ def compliance_query_optimized(request: ComplianceQuery):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _hitl_payload(result: dict[str, Any]) -> dict[str, Any]:
+    intent = result.get("intent")
+    payload = {**result, "intent": intent.value if hasattr(intent, "value") else intent}
+    if result.get("status") == "waiting_for_human":
+        draft = next(
+            (i.get("value", {}).get("draft_recommendation", "") for i in result.get("interrupts", [])
+             if isinstance(i.get("value"), dict)),
+            "",
+        )
+        payload["risk_level"] = extract_risk_level(draft)
+    else:
+        payload["risk_level"] = extract_risk_level(result.get("response", ""))
+    return payload
+
+
 @app.post("/v1/compliance/query/hitl")
 def compliance_query_hitl(request: HumanReviewStartRequest):
     """Start a checkpointed human-in-the-loop compliance flow."""
@@ -157,11 +175,7 @@ def compliance_query_hitl(request: HumanReviewStartRequest):
     thread_id = request.thread_id or str(uuid.uuid4())
     try:
         result = orchestrator.invoke_hitl(query=request.query, thread_id=thread_id)
-        intent = result.get("intent")
-        return {
-            **result,
-            "intent": intent.value if hasattr(intent, "value") else intent,
-        }
+        return _hitl_payload(result)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -182,11 +196,9 @@ def compliance_query_hitl_resume(
             reviewer_note=request.reviewer_note,
             reviewer=principal.subject if principal else "auth-disabled",
         )
-        intent = result.get("intent")
-        return {
-            **result,
-            "intent": intent.value if hasattr(intent, "value") else intent,
-        }
+        return _hitl_payload(result)
+    except ValueError as e:  # nothing pending for this thread (unknown, or already decided)
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -45,7 +45,8 @@ export function ApiSurface() {
             Everything is API-first
           </h2>
           <p className="mt-3 text-base" style={{ color: "var(--ink-secondary)" }}>
-            Full interactive docs are always available at{" "}
+            Requests need an <code className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[13px]">X-API-Key</code>{" "}
+            or a JWT; approving a held recommendation needs the reviewer scope. Full interactive docs are always available at{" "}
             <code className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[13px]">/docs</code>.
           </p>
         </div>

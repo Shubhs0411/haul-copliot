@@ -25,11 +25,37 @@ export interface ComplianceResponse {
   query: string;
   intent: string | null;
   response: string;
+  risk_level?: string;
   trace_id: string | null;
   route: string | null;
   timeline: Array<{ node?: string; [key: string]: unknown }>;
   optimizer: Record<string, unknown> | null;
   latency_ms: number;
+}
+
+export interface HitlInterrupt {
+  id: string | null;
+  value: {
+    type?: string;
+    intent?: string | null;
+    query?: string;
+    draft_recommendation?: string;
+    agent?: string | null;
+    trace_id?: string | null;
+    reason?: string;
+    allowed_actions?: string[];
+  } | null;
+}
+
+export interface HitlResult {
+  status: "waiting_for_human" | "completed";
+  thread_id: string;
+  query?: string;
+  intent?: string | null;
+  response?: string;
+  risk_level?: string;
+  interrupts?: HitlInterrupt[];
+  metadata?: Record<string, unknown>;
 }
 
 export interface DqfFinding {
@@ -68,6 +94,28 @@ export function runComplianceQuery(query: string, optimized = false) {
     optimized ? "/v1/compliance/query/optimized" : "/v1/compliance/query",
     { method: "POST", body: JSON.stringify({ query }) },
   );
+}
+
+export function startHumanReviewQuery(query: string) {
+  return request<HitlResult>("/v1/compliance/query/hitl", {
+    method: "POST",
+    body: JSON.stringify({ query }),
+  });
+}
+
+/** Approve or reject a held recommendation. Needs a reviewer key (hitl:approve scope).
+ * The key is sent only with this request and is never stored by the page. */
+export function decideHumanReview(
+  threadId: string,
+  approved: boolean,
+  reviewerKey: string,
+  reviewerNote?: string,
+) {
+  return request<HitlResult>(`/v1/compliance/query/hitl/${encodeURIComponent(threadId)}/resume`, {
+    method: "POST",
+    headers: { "X-API-Key": reviewerKey },
+    body: JSON.stringify({ approved, reviewer_note: reviewerNote || null }),
+  });
 }
 
 export function auditDqfPacket(packet: Record<string, unknown>) {
