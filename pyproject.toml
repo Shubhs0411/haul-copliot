@@ -24,11 +24,14 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "typer>=0.12.5,<0.13.0",
     "networkx>=3.4.0",
+    "pyjwt>=2.8.0",
     "docling>=2.0.0; python_version>='3.10'",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "mcp>=2.0,<3",
+    "langgraph-checkpoint-sqlite>=2.0.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "pytest-rich>=0.1.1",
@@ -36,9 +39,16 @@ dev = [
 lite = [
     "pypdf>=5.0.0",
 ]
+mcp = [
+    "mcp>=2.0,<3",
+]
+persist = [
+    "langgraph-checkpoint-sqlite>=2.0.0",
+]
 
 [project.scripts]
 haulcopilot = "demo.cli:app"
+haulcopilot-mcp = "src.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src"]

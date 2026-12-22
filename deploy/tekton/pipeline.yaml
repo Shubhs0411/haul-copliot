@@ -1,0 +1,124 @@
+# CI on OpenShift Pipelines (Tekton): clone -> unit tests -> build/push image -> bump GitOps tag.
+# Argo CD (deploy/argocd/application.yaml) watches deploy/openshift and rolls out the new tag.
+# git-clone and buildah come from OpenShift Pipelines via the cluster resolver.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: haul-copilot-ci
+spec:
+  params:
+    - name: git-url
+      type: string
+      default: https://github.com/Shubhs0411/haul-copliot.git
+    - name: git-revision
+      type: string
+      default: main
+    - name: image
+      type: string
+      default: image-registry.openshift-image-registry.svc:5000/haul-copilot/haul-copilot-api
+  workspaces:
+    - name: source
+    - name: git-credentials
+      description: basic-auth secret used to push the image tag bump
+  tasks:
+    - name: clone
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: git-clone
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: URL
+          value: $(params.git-url)
+        - name: REVISION
+          value: $(params.git-revision)
+      workspaces:
+        - name: output
+          workspace: source
+
+    - name: unit-tests
+      runAfter: ["clone"]
+      workspaces:
+        - name: source
+          workspace: source
+      taskSpec:
+        workspaces:
+          - name: source
+        steps:
+          - name: pytest
+            image: registry.access.redhat.com/ubi9/python-311:latest
+            workingDir: $(workspaces.source.path)
+            env:
+              - name: HOME
+                value: /tmp
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              python -m venv /tmp/venv && source /tmp/venv/bin/activate
+              pip install -q ".[lite,dev]"
+              # Auth and HITL tests run with fakes; no API keys needed.
+              python -m pytest evals -q -m "not integration"
+
+    - name: build-image
+      runAfter: ["unit-tests"]
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: buildah
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: IMAGE
+          value: $(params.image):$(tasks.clone.results.COMMIT)
+        - name: DOCKERFILE
+          value: ./Containerfile
+        - name: CONTEXT
+          value: .
+      workspaces:
+        - name: source
+          workspace: source
+
+    - name: bump-gitops-tag
+      runAfter: ["build-image"]
+      params:
+        - name: commit
+          value: $(tasks.clone.results.COMMIT)
+      workspaces:
+        - name: source
+          workspace: source
+        - name: git-credentials
+          workspace: git-credentials
+      taskSpec:
+        params:
+          - name: commit
+        workspaces:
+          - name: source
+          - name: git-credentials
+        steps:
+          - name: commit-tag
+            image: registry.access.redhat.com/ubi9/ubi:latest
+            workingDir: $(workspaces.source.path)
+            env:
+              - name: HOME
+                value: /tmp
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              dnf install -y -q git >/dev/null
+              cp $(workspaces.git-credentials.path)/.git-credentials /tmp/.git-credentials
+              cp $(workspaces.git-credentials.path)/.gitconfig /tmp/.gitconfig
+              git config --global --add safe.directory "$PWD"
+              git config user.name "tekton-ci"
+              git config user.email "tekton-ci@users.noreply.github.com"
+              sed -i "s/^\(\s*newTag:\).*/\1 $(params.commit)/" deploy/openshift/kustomization.yaml
+              if git diff --quiet; then echo "Tag already current"; exit 0; fi
+              git add deploy/openshift/kustomization.yaml
+              git commit -m "ci: deploy image $(params.commit) [skip ci]"
+              git push origin HEAD:main

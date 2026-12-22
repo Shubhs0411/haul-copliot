@@ -1,0 +1,7 @@
+.git
+.venv
+web
+evals/results/*
+data/chroma
+*.sqlite
+.env

@@ -5,7 +5,7 @@ services:
     plan: free
     region: oregon
     branch: main
-    buildCommand: pip install --upgrade pip && pip install -e ".[lite]"
+    buildCommand: pip install --upgrade pip && pip install -e ".[lite,persist]"
     startCommand: uvicorn src.api.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     autoDeployTrigger: commit
@@ -30,3 +30,14 @@ services:
         value: "true"
       - key: TRACE_DIR
         value: /opt/render/project/src/evals/results
+      # Public demo UI can query; ingest, eval runs and approvals need keys
+      - key: AUTH_PUBLIC_READ
+        value: "true"
+      - key: HAUL_API_KEYS
+        sync: false
+      - key: HAUL_REVIEWER_API_KEYS
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: HITL_CHECKPOINT_DB
+        value: /opt/render/project/src/data/hitl_checkpoints.sqlite

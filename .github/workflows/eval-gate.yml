@@ -75,7 +75,7 @@ jobs:
           PYEOF
         continue-on-error: true
 
-  # ── Integration eval (requires ANTHROPIC_API_KEY secret) ──────────────────
+  # ── Integration eval (requires GOOGLE_API_KEY secret) ─────────────────────
   integration-eval:
     name: Integration Eval Gate
     runs-on: ubuntu-latest
@@ -100,9 +100,19 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev]"
 
+      - name: Fail if the eval secret is missing
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+        run: |
+          if [ -z "$GOOGLE_API_KEY" ]; then
+            echo "::error::GOOGLE_API_KEY secret is not set, so the live eval would silently skip."
+            exit 1
+          fi
+
       - name: Run live eval harness
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The app runs on Gemini; the live eval skips itself unless GOOGLE_API_KEY is set.
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           FMCSA_WEB_KEY: ${{ secrets.FMCSA_WEB_KEY }}
           EVAL_MIN_PASS_RATE: "0.70"
           EVAL_N_CASES: "10"

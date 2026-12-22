@@ -19,7 +19,12 @@ python demo/cli.py architecture --mermaid | head -n 20
 
 echo
 echo "[2/7] Starting API server"
-uvicorn src.api.main:app --host 127.0.0.1 --port 8000 >/tmp/haulcopilot_demo_uvicorn.log 2>&1 &
+# Demo credentials: a service key (query/ingest/eval) and a reviewer key (approve)
+SERVICE_KEY="demo-service-key"
+REVIEWER_KEY="demo-reviewer-key"
+AUTH_DISABLED=false HAUL_API_KEYS="$SERVICE_KEY" HAUL_REVIEWER_API_KEYS="$REVIEWER_KEY" \
+  HITL_CHECKPOINT_DB=/tmp/haulcopilot_demo_hitl.sqlite \
+  uvicorn src.api.main:app --host 127.0.0.1 --port 8000 >/tmp/haulcopilot_demo_uvicorn.log 2>&1 &
 SERVER_PID=$!
 cleanup() {
   kill "$SERVER_PID" >/dev/null 2>&1 || true
@@ -29,12 +34,12 @@ sleep 2
 
 echo
 echo "[3/7] Fetch LangGraph architecture from API"
-curl -s http://127.0.0.1:8000/v1/graph/architecture | python -m json.tool
+curl -s -H "X-API-Key: $SERVICE_KEY" http://127.0.0.1:8000/v1/graph/architecture | python -m json.tool
 
 echo
 echo "[4/7] Start HITL query (expected: waiting_for_human)"
 HITL_START_JSON="$(curl -s -X POST http://127.0.0.1:8000/v1/compliance/query/hitl \
-  -H "Content-Type: application/json" \
+  -H "Content-Type: application/json" -H "X-API-Key: $SERVICE_KEY" \
   -d '{"query":"Should we approve DOT 2345678 for a high-value hazmat load today?"}')"
 echo "$HITL_START_JSON" | python -m json.tool
 THREAD_ID="$(HITL_START_JSON="$HITL_START_JSON" python - <<'PY'
@@ -50,15 +55,20 @@ if [[ -z "$THREAD_ID" ]]; then
 fi
 
 echo
-echo "[5/7] Resume HITL with explicit approval"
+echo "[5/7] Service key tries to approve (expected: 403, it lacks hitl:approve)"
+curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "http://127.0.0.1:8000/v1/compliance/query/hitl/${THREAD_ID}/resume" \
+  -H "Content-Type: application/json" -H "X-API-Key: $SERVICE_KEY" \
+  -d '{"approved": true}'
+
+echo "Reviewer approves the draft recommendation"
 curl -s -X POST "http://127.0.0.1:8000/v1/compliance/query/hitl/${THREAD_ID}/resume" \
-  -H "Content-Type: application/json" \
+  -H "Content-Type: application/json" -H "X-API-Key: $REVIEWER_KEY" \
   -d '{"approved": true, "reviewer_note": "Approved for operational demo"}' | python -m json.tool
 
 echo
 echo "[5b/7] DQF audit MVP"
 curl -s -X POST "http://127.0.0.1:8000/v1/dqf/audit" \
-  -H "Content-Type: application/json" \
+  -H "Content-Type: application/json" -H "X-API-Key: $SERVICE_KEY" \
   -d '{
     "packet": {
       "employment_application": true,
@@ -72,7 +82,7 @@ curl -s -X POST "http://127.0.0.1:8000/v1/dqf/audit" \
 
 echo
 echo "[6/7] Queue async ingestion job (text modality)"
-JOB_JSON="$(curl -s -X POST "http://127.0.0.1:8000/v1/ingest/jobs?modality=text&source=49%20CFR%20395.3(a)(1)%20limits%20driving%20time&category=REGULATION")"
+JOB_JSON="$(curl -s -X POST -H "X-API-Key: $SERVICE_KEY" "http://127.0.0.1:8000/v1/ingest/jobs?modality=text&source=49%20CFR%20395.3(a)(1)%20limits%20driving%20time&category=REGULATION")"
 echo "$JOB_JSON" | python -m json.tool
 JOB_ID="$(JOB_JSON="$JOB_JSON" python - <<'PY'
 import json,os
@@ -83,7 +93,7 @@ PY
 
 if [[ -n "$JOB_ID" ]]; then
   echo "Polling job status once:"
-  curl -s "http://127.0.0.1:8000/v1/ingest/jobs/${JOB_ID}" | python -m json.tool
+  curl -s -H "X-API-Key: $SERVICE_KEY" "http://127.0.0.1:8000/v1/ingest/jobs/${JOB_ID}" | python -m json.tool
 fi
 
 echo
