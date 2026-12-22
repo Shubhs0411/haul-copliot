@@ -113,6 +113,8 @@ jobs:
         env:
           # The app runs on Gemini; the live eval skips itself unless GOOGLE_API_KEY is set.
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          # google-genai 3.x defaults to the v1 API, where -latest model aliases don't exist
+          GOOGLE_GENAI_API_VERSION: v1beta
           FMCSA_WEB_KEY: ${{ secrets.FMCSA_WEB_KEY }}
           EVAL_MIN_PASS_RATE: "0.70"
           EVAL_N_CASES: "10"
