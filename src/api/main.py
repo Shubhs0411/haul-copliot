@@ -7,11 +7,15 @@ from typing import Any
 from dotenv import load_dotenv
 load_dotenv()  # load .env before any module reads os.getenv at import time
 
-from fastapi import FastAPI, HTTPException
+import os
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from src.graph.orchestrator import HaulCopilotOrchestrator
+from src.api.auth import enforce_auth, log_auth_mode
 from src.api.ingest_jobs import get_job_manager
 from src.compliance import audit_dqf_packet
 from src.eval.harness import EvalHarness
@@ -26,7 +30,10 @@ app = FastAPI(
     version="0.1.0",
     docs_url="/docs",
     redoc_url="/redoc",
+    # Every route goes through auth; required scope is decided per path in src/api/auth.py
+    dependencies=[Depends(enforce_auth)],
 )
+log_auth_mode()
 
 app.add_middleware(
     CORSMiddleware,
@@ -160,14 +167,20 @@ def compliance_query_hitl(request: HumanReviewStartRequest):
 
 
 @app.post("/v1/compliance/query/hitl/{thread_id}/resume")
-def compliance_query_hitl_resume(thread_id: str, request: HumanReviewDecisionRequest):
-    """Resume a paused HITL flow with reviewer decision."""
+def compliance_query_hitl_resume(
+    thread_id: str,
+    request: HumanReviewDecisionRequest,
+    http_request: Request,
+):
+    """Resume a paused HITL flow with reviewer decision. Requires the hitl:approve scope."""
     orchestrator = get_orchestrator()
+    principal = getattr(http_request.state, "principal", None)
     try:
         result = orchestrator.resume_hitl(
             thread_id=thread_id,
             approved=request.approved,
             reviewer_note=request.reviewer_note,
+            reviewer=principal.subject if principal else "auth-disabled",
         )
         intent = result.get("intent")
         return {
@@ -342,6 +355,21 @@ def graph_architecture():
 
 # ── Document ingestion endpoints ───────────────────────────────────────────────
 
+def _safe_ingest_path(path: str) -> str:
+    """Only allow server-side files under INGEST_ALLOWED_DIR (default ./data).
+
+    Without this, an authenticated caller could make the server read any file it
+    can access (for example /etc/passwd) into the knowledge base.
+    """
+    root = Path(os.getenv("INGEST_ALLOWED_DIR", "data")).resolve()
+    target = Path(path).resolve()
+    if target != root and root not in target.parents:
+        raise HTTPException(status_code=400, detail=f"Path must be inside {root}")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return str(target)
+
+
 @app.post("/v1/ingest/text")
 def ingest_text(
     text: str,
@@ -364,16 +392,18 @@ def ingest_text(
 def ingest_pdf(path: str, category: str = "REGULATION", source_type: str = "regulation"):
     """Ingest a local PDF into the knowledge base."""
     from src.knowledge.ingester import DocumentIngester
+    safe_path = _safe_ingest_path(path)  # validate before touching the KB
     ingester = DocumentIngester()
-    return ingester.ingest_pdf(path, category=category, source_type=source_type)
+    return ingester.ingest_pdf(safe_path, category=category, source_type=source_type)
 
 
 @app.post("/v1/ingest/image")
 def ingest_image(path: str, category: str = "INSPECTION", source_type: str = "inspection"):
     """Ingest an image (scan/photo). Uses OCR when Docling is available."""
     from src.knowledge.ingester import DocumentIngester
+    safe_path = _safe_ingest_path(path)  # validate before touching the KB
     ingester = DocumentIngester()
-    return ingester.ingest_image(path, category=category, source_type=source_type)
+    return ingester.ingest_image(safe_path, category=category, source_type=source_type)
 
 
 @app.post("/v1/ingest/audio")
@@ -409,6 +439,8 @@ def ingest_inspection(report: dict):
 @app.post("/v1/ingest/jobs")
 def submit_ingest_job(modality: str, source: str, category: str = "REGULATION"):
     """Queue an async ingestion job for heavier ingest workloads."""
+    if modality in {"pdf", "image"}:
+        source = _safe_ingest_path(source)
     manager = get_job_manager()
     job_id = manager.submit(modality=modality, source=source, category=category)
     return {"job_id": job_id, "status": "queued"}

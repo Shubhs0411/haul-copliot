@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
 import time
 import uuid
 from datetime import datetime
@@ -26,6 +28,40 @@ from src.observability.tracer import get_tracer
 
 
 ROUTER_MODEL = os.getenv("AGENT_MODEL", "gemini-flash-lite-latest")
+
+# Intents whose recommendations need a human sign-off before release.
+APPROVAL_REQUIRED_INTENTS = {
+    QueryIntent.CARRIER_VETTING,
+    QueryIntent.DRIVER_QUALIFICATION,
+    QueryIntent.MULTI_DOMAIN,
+}
+
+logger = logging.getLogger(__name__)
+
+
+def make_hitl_checkpointer() -> Any:
+    """Checkpoint store for paused human-review threads.
+
+    Set HITL_CHECKPOINT_DB to a file path to persist paused runs in SQLite, so an
+    approval request survives a server restart or redeploy. Without it, state is
+    kept in memory (fine for local demos, lost on restart).
+    """
+    db_path = os.getenv("HITL_CHECKPOINT_DB", "").strip()
+    if not db_path:
+        logger.warning("HITL_CHECKPOINT_DB not set; paused review threads are in-memory only.")
+        return MemorySaver()
+    try:
+        from langgraph.checkpoint.sqlite import SqliteSaver
+    except ImportError as e:  # optional dependency
+        raise RuntimeError(
+            "HITL_CHECKPOINT_DB is set but langgraph-checkpoint-sqlite is not installed. "
+            "Install with: pip install -e '.[persist]'"
+        ) from e
+    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    saver = SqliteSaver(conn)
+    saver.setup()
+    return saver
 
 
 class FreightState(TypedDict):
@@ -77,7 +113,7 @@ class HaulCopilotOrchestrator:
         self._oracle_agent = ComplianceOracleAgent(kb=self._kb)
 
         self._graph = self._build_graph()
-        self._hitl_checkpointer = MemorySaver()
+        self._hitl_checkpointer = make_hitl_checkpointer()
         self._hitl_graph = self._build_hitl_graph()
 
     def _build_graph(self) -> Any:
@@ -109,34 +145,45 @@ class HaulCopilotOrchestrator:
         return builder.compile()
 
     def _build_hitl_graph(self) -> Any:
-        """Graph variant with an explicit human approval interrupt gate."""
+        """Graph variant with a human approval gate on sensitive recommendations.
+
+        router -> specialist -> approval_gate -> synthesizer | halted
+
+        The gate sits AFTER the specialist so the reviewer approves the actual
+        draft recommendation, not just permission to run the analysis. On resume,
+        LangGraph replays only the gate node; the specialist's LLM work is already
+        checkpointed and is not repeated.
+        """
         builder = StateGraph(FreightState)
 
         builder.add_node("router", self._router_node)
-        builder.add_node("approval_gate", self._approval_gate_node)
         builder.add_node("carrier_vetting", self._carrier_node)
         builder.add_node("driver_qualification", self._driver_node)
         builder.add_node("csa_scoring", self._csa_node)
         builder.add_node("compliance_oracle", self._oracle_node)
+        builder.add_node("approval_gate", self._approval_gate_node)
         builder.add_node("synthesizer", self._synthesizer_node)
         builder.add_node("halted", self._halted_node)
 
         builder.set_entry_point("router")
-        builder.add_edge("router", "approval_gate")
         builder.add_conditional_edges(
-            "approval_gate",
-            self._route_after_approval,
+            "router",
+            self._route_to_agent,
             {
                 "carrier_vetting": "carrier_vetting",
                 "driver_qualification": "driver_qualification",
                 "csa_scoring": "csa_scoring",
                 "compliance_oracle": "compliance_oracle",
                 "multi_domain": "compliance_oracle",
-                "halted": "halted",
             },
         )
         for agent_node in ["carrier_vetting", "driver_qualification", "csa_scoring", "compliance_oracle"]:
-            builder.add_edge(agent_node, "synthesizer")
+            builder.add_edge(agent_node, "approval_gate")
+        builder.add_conditional_edges(
+            "approval_gate",
+            self._route_after_approval,
+            {"synthesizer": "synthesizer", "halted": "halted"},
+        )
         builder.add_edge("synthesizer", END)
         builder.add_edge("halted", END)
 
@@ -189,13 +236,9 @@ Respond with ONLY the category name, nothing else.""",
         return "compliance_oracle"
 
     def _approval_gate_node(self, state: FreightState) -> FreightState:
-        """Interrupt execution until a human explicitly approves sensitive flows."""
+        """Pause until a human approves or rejects the specialist's draft recommendation."""
         intent = state.get("intent")
-        requires_approval = intent in {
-            QueryIntent.CARRIER_VETTING,
-            QueryIntent.DRIVER_QUALIFICATION,
-            QueryIntent.MULTI_DOMAIN,
-        }
+        requires_approval = intent in APPROVAL_REQUIRED_INTENTS
         metadata = {**state.get("metadata", {})}
         metadata["requires_human_approval"] = requires_approval
 
@@ -207,7 +250,10 @@ Respond with ONLY the category name, nothing else.""",
                 "type": "human_approval",
                 "intent": intent.value if intent else None,
                 "query": state.get("query", ""),
-                "reason": "Sensitive compliance recommendation path requires human approval.",
+                "draft_recommendation": state.get("agent_response", ""),
+                "agent": metadata.get("agent"),
+                "trace_id": metadata.get("trace"),
+                "reason": "Sensitive compliance recommendation requires human approval before release.",
                 "allowed_actions": ["approve", "reject"],
             }
         )
@@ -224,7 +270,7 @@ Respond with ONLY the category name, nothing else.""",
     def _route_after_approval(self, state: FreightState) -> str:
         if state.get("metadata", {}).get("halted_by_human"):
             return "halted"
-        return self._route_to_agent(state)
+        return "synthesizer"
 
     def _halted_node(self, state: FreightState) -> FreightState:
         decision_payload = state.get("metadata", {}).get("human_review", {}).get("decision_payload")
@@ -235,7 +281,7 @@ Respond with ONLY the category name, nothing else.""",
         return {
             **state,
             "agent_response": (
-                "Execution stopped by human reviewer before specialist agent execution."
+                "Recommendation withheld: rejected by human reviewer and not released."
                 f"{note_line}"
             ),
         }
@@ -440,11 +486,20 @@ Do NOT add new information. Do NOT remove critical findings. Only improve clarit
             }
         return self._format_hitl_result(result, thread_id=thread_id)
 
-    def resume_hitl(self, thread_id: str, approved: bool, reviewer_note: str | None = None) -> dict[str, Any]:
+    def resume_hitl(
+        self,
+        thread_id: str,
+        approved: bool,
+        reviewer_note: str | None = None,
+        reviewer: str | None = None,
+    ) -> dict[str, Any]:
         """Resume a paused HITL flow with explicit human approval decision."""
         config = {"configurable": {"thread_id": thread_id}}
+        snapshot = self._hitl_graph.get_state(config)
+        if not snapshot.interrupts:
+            raise ValueError(f"No pending approval for thread {thread_id}")
         result = self._hitl_graph.invoke(
-            Command(resume={"approved": approved, "reviewer_note": reviewer_note}),
+            Command(resume={"approved": approved, "reviewer_note": reviewer_note, "reviewer": reviewer}),
             config=config,
         )
         if "__interrupt__" in result:

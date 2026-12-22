@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: haul-copilot-api
+  labels:
+    app: haul-copilot
+spec:
+  # One replica: ChromaDB and the SQLite checkpoint store live on a RWO volume.
+  # Scaling out would need Postgres checkpoints and a shared vector store.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: haul-copilot
+  template:
+    metadata:
+      labels:
+        app: haul-copilot
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: image-registry.openshift-image-registry.svc:5000/haul-copilot/haul-copilot-api:latest
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: CHROMA_PERSIST_DIR
+              value: /app/data/chroma
+            - name: HITL_CHECKPOINT_DB
+              value: /app/data/chroma/hitl_checkpoints.sqlite
+            - name: INGEST_ALLOWED_DIR
+              value: /app/data
+            - name: TRACE_DIR
+              value: /app/evals/results
+            - name: ORACLE_MODEL
+              value: gemini-flash-latest
+            - name: AGENT_MODEL
+              value: gemini-flash-lite-latest
+            - name: AUTH_PUBLIC_READ
+              value: "false"
+          envFrom:
+            # GOOGLE_API_KEY, FMCSA_WEB_KEY, HAUL_API_KEYS, HAUL_REVIEWER_API_KEYS, JWT_SECRET
+            - secretRef:
+                name: haul-copilot-secrets
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 250m
+              memory: 768Mi
+            limits:
+              cpu: "1"
+              memory: 1536Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /app/data/chroma
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: haul-copilot-data

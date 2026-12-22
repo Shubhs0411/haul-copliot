@@ -1,0 +1,21 @@
+# Argo CD (OpenShift GitOps) keeps the cluster in sync with deploy/openshift on main.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: haul-copilot
+  namespace: openshift-gitops
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Shubhs0411/haul-copliot.git
+    targetRevision: main
+    path: deploy/openshift
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: haul-copilot
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

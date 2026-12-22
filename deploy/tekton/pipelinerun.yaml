@@ -1,0 +1,21 @@
+# Manual run: oc create -f deploy/tekton/pipelinerun.yaml -n haul-copilot
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: haul-copilot-ci-
+spec:
+  pipelineRef:
+    name: haul-copilot-ci
+  taskRunTemplate:
+    serviceAccountName: pipeline
+  workspaces:
+    - name: source
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 1Gi
+    - name: git-credentials
+      secret:
+        secretName: haul-copilot-git-credentials

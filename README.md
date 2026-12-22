@@ -37,7 +37,9 @@ What is implemented:
 - Router -> specialist -> synthesizer flow.
 - API-first runtime via FastAPI.
 - Async ingestion jobs for heavier ingestion workloads.
-- HITL interrupt/resume flow with checkpointed thread state.
+- HITL interrupt/resume flow with checkpointed thread state (SQLite-persisted when configured).
+- API-key and JWT auth with per-route scopes.
+- MCP server exposing compliance tools to agent clients.
 
 ### Stage 3: System of Continuous Improvement
 
@@ -263,9 +265,85 @@ curl -s http://localhost:8000/v1/observability/traces/<TRACE_ID>
 - It is modular enough to evolve quickly without rewriting the stack.
 - It has measurable feedback loops via traces, timelines, and evals.
 
+## Human Approval (HITL)
+
+Carrier vetting, driver qualification and multi-domain answers pause for a reviewer:
+
+`router -> specialist -> approval_gate -> synthesizer | halted`
+
+- The gate sits after the specialist, so the reviewer approves the actual draft recommendation (returned as `draft_recommendation` in the interrupt payload).
+- Resuming replays only the gate; the specialist's LLM work is checkpointed and not repeated.
+- Set `HITL_CHECKPOINT_DB` to persist paused reviews in SQLite so they survive restarts (`pip install -e ".[persist]"`). Without it, state is in memory.
+- The reviewer's identity is recorded in `metadata.human_review.decision_payload.reviewer`.
+
+## Authentication and Least Privilege
+
+All routes except `/health` and the docs require credentials. See `src/api/auth.py`.
+
+| Credential | How to send | Scopes |
+|---|---|---|
+| Service API key (`HAUL_API_KEYS`) | `X-API-Key` header | `query`, `ingest`, `eval` |
+| Reviewer API key (`HAUL_REVIEWER_API_KEYS`) | `X-API-Key` header | `query`, `hitl:approve` |
+| JWT, HS256 (`JWT_SECRET`) | `Authorization: Bearer <token>` | from the token's `scope` claim |
+
+- Approving a held recommendation needs `hitl:approve`, which service keys don't have, so an automated caller can't approve its own output.
+- With no credentials configured, protected routes fail closed (401).
+- `AUTH_PUBLIC_READ=true` opens only `query` routes (used by the public demo UI); ingest, eval runs and approvals still need credentials.
+- `AUTH_DISABLED=true` is for local development only.
+- File ingestion (`/v1/ingest/pdf`, `/v1/ingest/image`, jobs) is limited to `INGEST_ALLOWED_DIR` (default `./data`).
+
+```bash
+curl -s -X POST http://localhost:8000/v1/compliance/query/hitl/<THREAD_ID>/resume \
+  -H "X-API-Key: $REVIEWER_KEY" -H "Content-Type: application/json" \
+  -d '{"approved": true, "reviewer_note": "Checked insurance on SAFER"}'
+```
+
+## MCP Server
+
+`src/mcp_server.py` exposes the system to MCP clients (Claude Code, Claude Desktop, custom agents) over stdio.
+
+```bash
+pip install -e ".[mcp,persist]"
+claude mcp add haul-copilot -- python -m src.mcp_server
+```
+
+| Tool | What it does |
+|---|---|
+| `compliance_query` | Runs the HITL graph; sensitive answers return `waiting_for_human` with a draft and `thread_id` |
+| `review_status` | Pending, rejected or released for a `thread_id` |
+| `search_regulations` | Semantic search over indexed regulations |
+| `audit_driver_qualification_file` | DQF packet audit under 49 CFR 391 |
+| `carrier_violation_history` | Knowledge-graph violation history for a DOT number |
+
+Resource: `regulation://{name}` (for example `regulation://fmcsa_hos`).
+
+There is deliberately no approve tool: approvals go through the API with the `hitl:approve` scope. Point the API and MCP server at the same `HITL_CHECKPOINT_DB` so a review started from an agent can be approved by a person.
+
+## Deployment
+
+- **Render** (`render.yaml`): public demo with `AUTH_PUBLIC_READ=true`. Set the key secrets in the dashboard. Note that Render's free plan has ephemeral disk, so paused reviews persist across restarts only with a persistent disk.
+- **OpenShift** (`deploy/`):
+  - `Containerfile`: non-root image compatible with the restricted SCC.
+  - `deploy/openshift/`: Deployment, Service, TLS Route and PVC (Kustomize).
+  - `deploy/tekton/pipeline.yaml`: OpenShift Pipelines CI that clones, runs unit tests, builds with buildah, and commits the new image tag.
+  - `deploy/argocd/application.yaml`: OpenShift GitOps (Argo CD) syncs `deploy/openshift` with auto-prune and self-heal.
+
+```bash
+oc new-project haul-copilot
+oc create secret generic haul-copilot-secrets --from-literal=GOOGLE_API_KEY=... \
+  --from-literal=HAUL_API_KEYS=... --from-literal=HAUL_REVIEWER_API_KEYS=... --from-literal=JWT_SECRET=...
+oc apply -f deploy/tekton/pipeline.yaml
+oc apply -f deploy/argocd/application.yaml
+oc create -f deploy/tekton/pipelinerun.yaml
+```
+
+## CI
+
+`.github/workflows/eval-gate.yml` runs unit tests on every push and PR, and on `main` runs the live eval harness against Gemini (needs the `GOOGLE_API_KEY` repo secret; the job fails if it's missing instead of silently skipping).
+
 ## Test
 
 ```bash
 source .venv/bin/activate
-python -m pytest evals/test_unit.py -q
+python -m pytest evals -q -m "not integration"
 ```
